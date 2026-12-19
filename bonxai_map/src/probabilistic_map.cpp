@@ -88,16 +88,10 @@ void Bonxai::ProbabilisticMap::updateFreeCells(const Vector3D& origin) {
   // Mark the voxels traversed by the rays, one bit each. Most steps visit a voxel that another
   // ray of this scan already visited: they set again a bit in the 64 bytes of a leaf, instead
   // of reading a cell in its 2 KB.
-  CoordMap<Mask> traversed;  // one mask per root of the grid, its bits grouped by leaf
-  Mask* mask = nullptr;
-  CoordT mask_key;
-  auto visitFreeCell = [this, &traversed, &mask, &mask_key](const CoordT& coord) {
-    const CoordT key = _grid.getRootKey(coord);
-    if (!mask || key != mask_key) {
-      mask = &traversed.try_emplace(key, _grid.innetBits() + _grid.leafBits()).first->second;
-      mask_key = key;
-    }
-    mask->setOn(_grid.getInnerIndex(coord) << (3 * _grid.leafBits()) | _grid.getLeafIndex(coord));
+  BinaryVoxelGrid traversed(_grid.voxelSize());
+  auto traversed_accessor = traversed.createAccessor();
+  auto visitFreeCell = [&traversed_accessor](const CoordT& coord) {
+    traversed_accessor.setCellOn(coord);
     return true;
   };
 
@@ -116,24 +110,12 @@ void Bonxai::ProbabilisticMap::updateFreeCells(const Vector3D& origin) {
   // Apply exactly one probability update per touched cell. Every endpoint is flagged, so a
   // traversed cell still kUnseen is not one.
   auto accessor = _grid.createAccessor();
-  const int32_t leaf_bits = int32_t(_grid.leafBits());
-  const int32_t inner_bits = int32_t(_grid.innetBits());
-  const int32_t leaf_mask = (1 << leaf_bits) - 1;
-  const int32_t inner_mask = (1 << inner_bits) - 1;
-  for (const auto& [key, marks] : traversed) {
-    for (auto it = marks.beginOn(); it; ++it) {
-      const int32_t i = int32_t(*it);
-      const int32_t j = i >> (3 * leaf_bits);
-      CellT* cell = accessor.value(
-          {key.x | ((j & inner_mask) << leaf_bits) | (i & leaf_mask),
-           key.y | (((j >> inner_bits) & inner_mask) << leaf_bits) | ((i >> leaf_bits) & leaf_mask),
-           key.z | ((j >> (2 * inner_bits)) << leaf_bits) | ((i >> (2 * leaf_bits)) & leaf_mask)},
-          true);
-      if (cell->flags == CellT::kUnseen) {
-        applyMiss(cell);
-      }
+  traversed.forEachCell([&accessor, &applyMiss](auto&, const CoordT& coord) {
+    CellT* cell = accessor.value(coord, true);
+    if (cell->flags == CellT::kUnseen) {
+      applyMiss(cell);
     }
-  }
+  });
   for (const auto& [coord, cell] : _ray_targets) {
     if (cell->flags == CellT::kHit) {
       applyHit(cell);
