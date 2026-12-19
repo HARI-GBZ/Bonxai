@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -647,4 +648,87 @@ TEST(VoxelGridAllocatorTest, CellsOfAnOverAlignedTypeAreAligned) {
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(p) % alignof(OverAligned), 0u);
   }
+}
+
+namespace {
+
+// cells of three scales, on both sides of zero
+std::vector<Bonxai::CoordT> scatteredCoords() {
+  std::vector<Bonxai::CoordT> coords;
+  uint32_t seed = 1;
+  auto next = [&seed](int32_t range) {
+    seed = seed * 1664525u + 1013904223u;
+    return int32_t((seed >> 8) % uint32_t(2 * range + 1)) - range;
+  };
+  for (int32_t range : {6, 60, 600}) {
+    for (int i = 0; i < 4000; ++i) {
+      coords.push_back({next(range), next(range), next(range)});
+    }
+  }
+  return coords;
+}
+
+bool inBox(const Bonxai::CoordT& c, const Bonxai::CoordT& min, const Bonxai::CoordT& max) {
+  return c.x >= min.x && c.x <= max.x && c.y >= min.y && c.y <= max.y && c.z >= min.z &&
+         c.z <= max.z;
+}
+
+}  // namespace
+
+TEST(VoxelGridBox, ForEachCellInABoxIsTheFilteredForEachCell) {
+  Bonxai::VoxelGrid<int> grid(1.0);
+  auto accessor = grid.createAccessor();
+  int value = 0;
+  for (const auto& coord : scatteredCoords()) {
+    accessor.setValue(coord, ++value);
+  }
+  const std::vector<std::pair<Bonxai::CoordT, Bonxai::CoordT>> boxes = {
+      {{-40, -33, -7}, {31, 32, 8}},         {{0, 0, 0}, {0, 0, 0}}, {{-8, -8, -8}, {-1, -1, -1}},
+      {{-700, -700, -700}, {700, 700, 700}}, {{5, 5, 5}, {4, 4, 4}}, {{900, 0, 0}, {999, 9, 9}}};
+  for (const auto& [min, max] : boxes) {
+    std::unordered_map<Bonxai::CoordT, int> expected, found;
+    grid.forEachCell([&, lo = min, hi = max](int& v, const Bonxai::CoordT& c) {
+      if (inBox(c, lo, hi)) {
+        expected[c] = v;
+      }
+    });
+    grid.forEachCell([&](const int& v, const Bonxai::CoordT& c) { found[c] = v; }, min, max);
+    EXPECT_EQ(found, expected);
+  }
+}
+
+TEST(VoxelGridBox, RemoveOutsideKeepsTheBoxAndFreesTheRest) {
+  Bonxai::VoxelGrid<int> grid(1.0);
+  auto accessor = grid.createAccessor();
+  int value = 0;
+  for (const auto& coord : scatteredCoords()) {
+    accessor.setValue(coord, ++value);
+  }
+  std::unordered_map<Bonxai::CoordT, int> before;
+  grid.forEachCell([&](int& v, const Bonxai::CoordT& c) { before[c] = v; });
+  const size_t mem = grid.memUsage();
+
+  const Bonxai::CoordT min{-40, -33, -7}, max{31, 32, 8};
+  grid.removeOutside(min, max);
+
+  size_t kept = 0;
+  for (const auto& [coord, v] : before) {
+    const int* cell = accessor.value(coord);  // an accessor created before the removal
+    if (inBox(coord, min, max)) {
+      ASSERT_NE(cell, nullptr);
+    }
+    if (cell) {
+      EXPECT_EQ(*cell, v);
+      // no further than the rest of a root: 31 cells
+      EXPECT_TRUE(
+          inBox(coord, {min.x - 31, min.y - 31, min.z - 31}, {max.x + 31, max.y + 31, max.z + 31}));
+      ++kept;
+    }
+  }
+  EXPECT_EQ(kept, grid.activeCellsCount());
+  EXPECT_LT(kept, before.size() / 2);
+  EXPECT_LT(grid.memUsage(), mem);
+
+  accessor.setValue({500, 500, 500}, 7);  // and the grid can grow again
+  EXPECT_EQ(*accessor.value({500, 500, 500}), 7);
 }

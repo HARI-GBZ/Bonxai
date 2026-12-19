@@ -275,6 +275,27 @@ class VoxelGrid {
     static_cast<const VoxelGrid*>(this)->forEachCell(func);
   }
 
+  /**
+   *  @brief the same as forEachCell(func), but only for the active cells inside a box. The
+   *  roots and leaves outside of it are not visited, so the cost depends on the box and
+   *  not on the size of the grid.
+   *
+   *  @param min,max  opposite corners of the box, both included
+   */
+  template <class VisitorFunction>
+  void forEachCell(VisitorFunction func, const CoordT& min, const CoordT& max) const;
+
+  /**
+   *  @brief Free the parts of the grid far from a box, for instance around a moving robot,
+   *  to bound the memory. It works by root: the cells inside the box are never changed, and
+   *  those outside are freed only if their whole root (32 cells per side, by default) is.
+   *  The memory of the leaves returns to the system in chunks of 512 leaves, once no leaf of
+   *  the chunk is in use. As with releaseUnusedMemory(), existing Accessors detect it.
+   *
+   *  @param min,max  opposite corners of the box, both included
+   */
+  void removeOutside(const CoordT& min, const CoordT& max);
+
   void clear(ClearOption opt);
 
   // You should never use this function directly. It is exposed in the public API only
@@ -881,6 +902,74 @@ inline void VoxelGrid<DataT, Shape>::forEachCell(VisitorFunction func) const {
       }
     }
   }
+}
+
+//----------------------------------
+template <typename DataT, typename Shape>
+template <class VisitorFunction>
+inline void VoxelGrid<DataT, Shape>::forEachCell(
+    VisitorFunction func, const CoordT& min, const CoordT& max) const {
+  // does the cube of cells from corner to corner | last touch the box?
+  auto touches = [&min, &max](const CoordT& corner, int32_t last) {
+    return corner.x <= max.x && corner.y <= max.y && corner.z <= max.z &&
+           (corner.x | last) >= min.x && (corner.y | last) >= min.y && (corner.z | last) >= min.z;
+  };
+  const int32_t leaf_bits = int32_t(shape_.LEAF_BITS);
+  const int32_t inner_bits = int32_t(shape_.INNER_BITS);
+  const int32_t leaf_mask = int32_t(shape_.LEAF_MASK);
+  const int32_t inner_mask = int32_t(shape_.INNER_MASK);
+
+  for (const auto& [root, inner_grid] : root_map) {
+    if (!touches(root, (1 << shape_.LOG2_N) - 1)) {
+      continue;
+    }
+    for (auto inner_it = inner_grid.mask().beginOn(); inner_it; ++inner_it) {
+      const int32_t i = int32_t(*inner_it);
+      const CoordT leaf = {
+          root.x | ((i & inner_mask) << leaf_bits),
+          root.y | (((i >> inner_bits) & inner_mask) << leaf_bits),
+          root.z | (((i >> (2 * inner_bits)) & inner_mask) << leaf_bits)};
+      if (!touches(leaf, leaf_mask)) {
+        continue;
+      }
+      const auto& leaf_grid = inner_grid.cell(i);
+      for (auto leaf_it = leaf_grid->mask().beginOn(); leaf_it; ++leaf_it) {
+        const int32_t j = int32_t(*leaf_it);
+        const CoordT pos = {
+            leaf.x | (j & leaf_mask), leaf.y | ((j >> leaf_bits) & leaf_mask),
+            leaf.z | ((j >> (2 * leaf_bits)) & leaf_mask)};
+        if (!touches(pos, 0)) {
+          continue;
+        }
+        if constexpr (std::is_same_v<DataT, EmptyVoxel>) {
+          EmptyVoxel dummy{};
+          func(dummy, pos);
+        } else {
+          func(leaf_grid->cell(j), pos);
+        }
+      }
+    }
+  }
+}
+
+template <typename DataT, typename Shape>
+inline void VoxelGrid<DataT, Shape>::removeOutside(const CoordT& min, const CoordT& max) {
+  const int32_t last = (1 << shape_.LOG2_N) - 1;
+  std::vector<CoordT> outside;
+  for (const auto& [root, inner_grid] : root_map) {
+    if (root.x > max.x || root.y > max.y || root.z > max.z || (root.x | last) < min.x ||
+        (root.y | last) < min.y || (root.z | last) < min.z) {
+      outside.push_back(root);
+    }
+  }
+  if (outside.empty()) {
+    return;
+  }
+  ++cache_epoch_.value;
+  for (const auto& root : outside) {
+    root_map.erase(root);
+  }
+  leaf_block_allocator_.releaseUnusedMemory();
 }
 
 }  // namespace Bonxai
