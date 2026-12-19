@@ -293,34 +293,21 @@ inline void ExactRayIterator(
   setup((coord_to.z + 0.5) * resolution - from.z(), from.z(), cz, sz, tz, dz);
 
   while (true) {
-    // advance along the axis with the closest boundary crossing
-    if (tx < ty) {
-      if (tx < tz) {
-        if (tx > 1.0) {
-          return;  // no boundary crossing left before the end of the segment
-        }
-        cx += sx;
-        tx += dx;
-      } else {
-        if (tz > 1.0) {
-          return;
-        }
-        cz += sz;
-        tz += dz;
-      }
-    } else if (ty < tz) {
-      if (ty > 1.0) {
-        return;
-      }
-      cy += sy;
-      ty += dy;
-    } else {
-      if (tz > 1.0) {
-        return;
-      }
-      cz += sz;
-      tz += dz;
+    // Advance along the axis with the closest boundary crossing. Which one it is changes at
+    // almost every step, and no branch predictor can guess it: select, do not branch.
+    const bool x_before_y = tx < ty;
+    const bool move_x = x_before_y & (tx < tz);
+    const bool move_y = !x_before_y & (ty < tz);
+    const bool move_z = !(move_x | move_y);
+    if ((move_x ? tx : (move_y ? ty : tz)) > 1.0) {
+      return;  // no boundary crossing left before the end of the segment
     }
+    cx += move_x ? sx : 0;
+    cy += move_y ? sy : 0;
+    cz += move_z ? sz : 0;
+    tx += move_x ? dx : 0.0;
+    ty += move_y ? dy : 0.0;
+    tz += move_z ? dz : 0.0;
     if (cx == coord_to.x && cy == coord_to.y && cz == coord_to.z) {
       return;  // the endpoint voxel is excluded
     }
